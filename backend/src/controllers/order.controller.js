@@ -7,6 +7,22 @@ import Order from "../models/Order.model.js";
 import { deleteCache } from "../utils/cache.js";
 import { ALL_PRODUCTS_CACHE_KEY } from "../constants/redisKeys.js";
 
+const releaseStock = async (reserved) => {
+  await Promise.all(
+    reserved.map(({ productId, quantity }) =>
+      Product.updateOne(
+        { _id: productId },
+        { $inc: { stock: quantity }, $set: { inStock: true } }
+      ).catch((error) => {
+        console.error(
+          `Failed to release stock for product ${productId}:`,
+          error.message
+        );
+      })
+    )
+  );
+};
+
 export const createOrder = asyncHandler(async (req, res) => {
   const { items } = req.body;
 
@@ -38,86 +54,77 @@ export const createOrder = asyncHandler(async (req, res) => {
 
   const productIds = Array.from(allProductsMap.keys());
   const productsToDeleteCache = new Set();
+
+  const products = await Product.find({ _id: { $in: productIds } }).select(
+    "name price"
+  );
+
+  if (products.length !== productIds.length) {
+    throw new ApiError(404, "One or more products were not found");
+  }
+
+  const productMap = new Map();
+  for (const product of products) {
+    productMap.set(product._id.toString(), product);
+  }
+
+  let totalAmount = 0;
+  const orderItems = [];
+
+  for (const [productId, quantity] of allProductsMap) {
+    const product = productMap.get(productId);
+
+    if (!product) {
+      throw new ApiError(404, `Product ${productId} not found`);
+    }
+
+    totalAmount += product.price * quantity;
+
+    orderItems.push({
+      product: product._id,
+      quantity,
+      price: product.price,
+    });
+  }
+
+  const reserved = [];
   let order;
 
-  const session = await mongoose.startSession();
   try {
-    await session.withTransaction(async () => {
-      const products = await Product.find({
-        _id: { $in: productIds },
-      }).session(session);
+    for (const [productId, quantity] of allProductsMap) {
+      const updatedProduct = await Product.findOneAndUpdate(
+        { _id: productId, stock: { $gte: quantity } },
+        { $inc: { stock: -quantity } },
+        { returnDocument: "after" }
+      );
 
-      if (products.length !== productIds.length) {
-        throw new ApiError(404, "One or more products were not found");
-      }
-
-      const productMap = new Map();
-      for (const product of products) {
-        productMap.set(product._id.toString(), product);
-      }
-
-      let totalAmount = 0;
-      const orderItems = [];
-
-      for (const [productId, quantity] of allProductsMap) {
-        const product = productMap.get(productId);
-
-        if (!product) {
-          throw new ApiError(404, `Product ${productId} not found`);
-        }
-
-        const itemTotal = product.price * quantity;
-        totalAmount += itemTotal;
-
-        orderItems.push({
-          product: product._id,
-          quantity: quantity,
-          price: product.price,
-        });
-      }
-
-      for (const [productId, quantity] of allProductsMap) {
-        const product = productMap.get(productId);
-        const updatedProduct = await Product.findOneAndUpdate(
-          {
-            _id: product._id,
-            stock: { $gte: quantity },
-          },
-          {
-            $inc: { stock: -quantity },
-          },
-          {
-            returnDocument: "after",
-            session,
-          }
+      if (!updatedProduct) {
+        throw new ApiError(
+          400,
+          `Insufficient stock for product "${productMap.get(productId).name}"`
         );
-
-        if (!updatedProduct) {
-          throw new ApiError(
-            400,
-            `Insufficient stock for product "${product.name}"`
-          );
-        }
-
-        if (updatedProduct.stock === 0) {
-          await Product.updateOne(
-            { _id: product._id },
-            { $set: { inStock: false } },
-            { session }
-          );
-          productsToDeleteCache.add(product._id.toString());
-        }
       }
-      order = new Order({
-        user: req.user.id,
-        items: orderItems,
-        totalAmount,
-        status: "pending",
-      });
-      order = await order.save({ session });
+
+      reserved.push({ productId, quantity });
+
+      if (updatedProduct.stock === 0) {
+        await Product.updateOne(
+          { _id: productId, stock: 0 },
+          { $set: { inStock: false } }
+        );
+        productsToDeleteCache.add(productId);
+      }
+    }
+
+    order = await Order.create({
+      user: req.user.id,
+      items: orderItems,
+      totalAmount,
+      status: "pending",
     });
-  } finally {
-    await session.endSession();
+  } catch (error) {
+    await releaseStock(reserved);
+    throw error;
   }
 
   if (productsToDeleteCache.size > 0) {
